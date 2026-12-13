@@ -200,12 +200,65 @@ pub(crate) fn hook_payload_event(agent: &str, input: &str) -> Option<AgentEvent>
 }
 
 pub fn handle_hook(agent: &str) -> ExitCode {
-    let input = match read_stdin() {
-        Some(s) if !s.is_empty() => s,
-        _ => return ExitCode::SUCCESS,
+    let mut run = HookRun::new();
+    let code = handle_hook_inner(agent, &mut run);
+    // Issue #874: every run leaves one line in `hook.log`. The watchdog of a
+    // status-only run may have taken the claim first; it then logs and exits.
+    if claim_log(&run.claim) {
+        crate::hook_log::record(&run.entry(agent));
+    }
+    code
+}
+
+fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
+    use crate::hook_log::{HookClass, HookOutcome};
+
+    let is_claude = is_claude_agent(agent);
+    let budgets = StatusHookBudgets::from_env();
+    // Every Claude Code run reads stdin under a deadline: the event name is
+    // inside the payload, so the deadline cannot wait for the class (issue
+    // #874). A payload that is whole JSON by then is kept. Other agents read
+    // as they always did.
+    let stdin_started = std::time::Instant::now();
+    let read = if is_claude {
+        read_stdin_within(std::io::stdin(), MAX_STDIN_BYTES, budgets.stdin)
+    } else {
+        read_stdin().map_or(StdinRead::Failed, StdinRead::Complete)
+    };
+    run.times.stdin_ms = Some(elapsed_ms(stdin_started));
+    run.stage.set(HookStage::Build);
+    let build_started = std::time::Instant::now();
+    let input = match read {
+        StdinRead::Complete(text) if !text.is_empty() => text,
+        StdinRead::TimedOut(bytes) => match whole_json_payload(bytes) {
+            Some(text) => text,
+            None => {
+                run.outcome = HookOutcome::StdinTimeout;
+                return ExitCode::SUCCESS;
+            }
+        },
+        StdinRead::OverCap => {
+            run.outcome = HookOutcome::StdinOverCap;
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            run.outcome = HookOutcome::Empty;
+            return ExitCode::SUCCESS;
+        }
     };
 
+    let payload = serde_json::from_str::<Value>(&input).ok();
+    if let Some(payload) = &payload {
+        (run.event, run.tool) = crate::hook_log::payload_labels(payload);
+    }
+    let hook_event_name = payload
+        .as_ref()
+        .and_then(|payload| payload.get("hook_event_name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
     let Some(mut event) = hook_payload_event(agent, &input) else {
+        run.outcome = HookOutcome::NoEvent;
         return ExitCode::SUCCESS;
     };
 
@@ -215,11 +268,12 @@ pub fn handle_hook(agent: &str) -> ExitCode {
     // A test standing in for a hook from before the deck's messages does
     // nothing for the inbox at all.
     let pre_inbox = crate::inbox_oneshot::stands_in_for_pre_inbox_hooks();
-    if matches!(agent, "claude-code" | "claude_code" | "claude")
+    if is_claude
         && !pre_inbox
         && crate::inbox_prompt::in_deck_pane()
         && let Some(output) = claude_inbox_hooks(&input, &mut event, &mut announce)
     {
+        run.class = HookClass::Context;
         output.print();
     }
     // PRD #1666 S7: Codex's side. A `Stop` that hands messages over keeps the
@@ -228,7 +282,10 @@ pub fn handle_hook(agent: &str) -> ExitCode {
     if agent == "codex" && !pre_inbox && crate::inbox_prompt::in_deck_pane() {
         match codex_inbox_hooks(&input, &mut event, &mut announce) {
             CodexInbox::Nothing => {}
-            CodexInbox::Print(output) => output.print(),
+            CodexInbox::Print(output) => {
+                run.class = HookClass::Context;
+                output.print();
+            }
             // PRD #1666 part 3 (H4): a hand-over whose output was written and
             // flushed whole with a block in it goes on with the turn. One the
             // fence refused whole printed nothing, and one whose write or
@@ -241,6 +298,7 @@ pub fn handle_hook(agent: &str) -> ExitCode {
             // a possible repeat.
             #[cfg(unix)]
             CodexInbox::TurnEnd(injection) => {
+                run.class = HookClass::Context;
                 if injection.print().continues_turn() {
                     return ExitCode::SUCCESS;
                 }
@@ -248,11 +306,16 @@ pub fn handle_hook(agent: &str) -> ExitCode {
         }
     }
 
+    if announce.is_some() {
+        run.class = HookClass::Context;
+    }
+
     // PRD #1631: a Claude Code question the deck can answer through this hook
     // is HELD — the hook waits for the daemon's decision and prints it.
     if !matches!(agent, "opencode" | "codex" | "devin")
         && let Some(held) = claude_held_question(&event, &input)
     {
+        run.class = HookClass::Gated;
         let reply = hold_question(&event, CLAUDE_HOLD_DEADLINE);
         if let Some(decision) = reply.as_ref().and_then(|reply| {
             crate::question::claude_decision(
@@ -273,20 +336,28 @@ pub fn handle_hook(agent: &str) -> ExitCode {
     // through the daemon's provenance gate as an unheld `question` message —
     // a bare event carrying either is applied as a plain status.
     if carries_question_metadata(&event) {
+        run.class = HookClass::Gated;
         send_question_unheld_at(&client_socket_path(), event, UNHELD_QUESTION_WAIT);
         return ExitCode::SUCCESS;
     }
 
+    // Issue #874: a status-only Claude Code event is the one send that is
+    // bounded. Anything that announced, held or carried a question has left
+    // above, so what is left here only reports status.
+    let bounded = announce.is_none() && status_only_hook(agent, hook_event_name);
+    let watchdog = bounded.then(|| {
+        run.class = HookClass::Status;
+        run.arm_watchdog(agent, budgets.budget)
+    });
+
     // PRD #1497: the turn's final reply, for the daemon's reading
     // subscribers. Read from the raw payload, so a reply of a strange shape
     // costs the reply and never the event.
-    let reply = serde_json::from_str::<Value>(&input)
-        .ok()
-        .and_then(|payload| match agent {
-            "opencode" => extract_opencode_turn_reply(&payload),
-            "codex" => extract_codex_hook_turn_reply(&payload),
-            _ => extract_turn_reply(&payload),
-        });
+    let reply = payload.as_ref().and_then(|payload| match agent {
+        "opencode" => extract_opencode_turn_reply(payload),
+        "codex" => extract_codex_hook_turn_reply(payload),
+        _ => extract_turn_reply(payload),
+    });
 
     // Issue #318: present this pane's hook capability token, so the daemon can
     // tell this pane's own report from one naming it from outside.
@@ -295,21 +366,44 @@ pub fn handle_hook(agent: &str) -> ExitCode {
         .and_then(|line| with_turn_reply(line, reply.as_ref()))
     {
         Ok(j) => j,
-        Err(_) => return ExitCode::SUCCESS,
+        Err(_) => {
+            run.outcome = HookOutcome::NoEvent;
+            return ExitCode::SUCCESS;
+        }
     };
+    run.times.build_ms = Some(elapsed_ms(build_started));
 
     // The announce goes FIRST on the same connection (design §6.5): the daemon
     // reads one connection's lines in order, so it knows a native waiter is
     // coming before the Idle this SessionStart reports could ring the doorbell.
-    let _ = match announce {
-        Some(announce) => send_lines_and_drain(&format!("{announce}\n{json}")),
-        None => send_to_socket(&json),
-    };
+    if bounded {
+        run.outcome = match send_to_socket_bounded_staged_at(
+            &client_socket_path(),
+            &json,
+            budgets.send,
+            &run.stage,
+            &mut run.times,
+        ) {
+            BoundedSend::Sent => HookOutcome::Sent,
+            BoundedSend::ConnectFailed(kind) => HookOutcome::ConnectFailed(kind),
+            BoundedSend::WriteFailed(kind) => HookOutcome::WriteFailed(kind),
+        };
+        run.stage.set(HookStage::Done);
+        if let Some(watchdog) = watchdog {
+            watchdog.cancel();
+        }
+    } else {
+        let _ = match announce {
+            Some(announce) => send_lines_and_drain(&format!("{announce}\n{json}")),
+            None => send_to_socket(&json),
+        };
+    }
     // PRD #1666 part 2: a daemon that did not confirm it serves receipts or
     // did not answer in time, or a socket this user may not use, was handed
     // nothing, and the hook said so on stderr. Claude Code shows the stderr of a hook that exits
     // non-zero (other than 2) and goes on with the prompt.
     if crate::inbox_oneshot::reported_refusal() {
+        run.exit = 1;
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -817,6 +911,339 @@ impl StatusHookBudgets {
     }
 }
 
+/// The Claude Code hook events that only report status: the ones the bounds of
+/// issue #874 apply to. `Stop`, `SessionStart`, `UserPromptSubmit` and
+/// `PermissionRequest` are not here: they carry a reply, print context or hold
+/// the agent, and keep their own behaviour.
+pub(crate) const STATUS_ONLY_HOOK_EVENTS: [&str; 9] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "PreCompact",
+    "SubagentStart",
+    "SubagentStop",
+    "StopFailure",
+    "SessionEnd",
+];
+
+/// Whether `agent` is one of the names Claude Code's hooks run under.
+fn is_claude_agent(agent: &str) -> bool {
+    matches!(agent, "claude-code" | "claude_code" | "claude")
+}
+
+/// Whether a `hook --agent <agent>` run for `hook_event_name` only reports
+/// status and so runs under the bounds of issue #874 (Claude Code only).
+pub(crate) fn status_only_hook(agent: &str, hook_event_name: &str) -> bool {
+    is_claude_agent(agent) && STATUS_ONLY_HOOK_EVENTS.contains(&hook_event_name)
+}
+
+/// The step a hook run is in, kept where the watchdog can read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HookStage {
+    Stdin = 0,
+    Build = 1,
+    Connect = 2,
+    Write = 3,
+    Done = 4,
+}
+
+impl HookStage {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Stdin,
+            1 => Self::Build,
+            2 => Self::Connect,
+            3 => Self::Write,
+            _ => Self::Done,
+        }
+    }
+
+    /// The stage the log line names. A run that is `Done` has nothing left to
+    /// stall in, so the nearest stage is the write.
+    pub(crate) fn log_stage(self) -> crate::hook_log::LogStage {
+        match self {
+            Self::Stdin => crate::hook_log::LogStage::Stdin,
+            Self::Build => crate::hook_log::LogStage::Build,
+            Self::Connect => crate::hook_log::LogStage::Connect,
+            Self::Write | Self::Done => crate::hook_log::LogStage::Write,
+        }
+    }
+}
+
+/// The current [`HookStage`], shared between the run and its watchdog.
+#[derive(Clone, Debug)]
+pub(crate) struct StageCell(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl StageCell {
+    pub(crate) fn new(stage: HookStage) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            stage as u8,
+        )))
+    }
+
+    pub(crate) fn set(&self, stage: HookStage) {
+        self.0
+            .store(stage as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn get(&self) -> HookStage {
+        HookStage::from_u8(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// The milliseconds each step of a run took, `None` for a step not reached.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageTimes {
+    pub(crate) stdin_ms: Option<u64>,
+    pub(crate) build_ms: Option<u64>,
+    pub(crate) connect_ms: Option<u64>,
+    pub(crate) write_ms: Option<u64>,
+}
+
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Take the right to write a run's one `hook.log` line: `true` for the first
+/// caller only, so a normal finish and the watchdog never both log.
+pub(crate) fn claim_log(claim: &std::sync::atomic::AtomicBool) -> bool {
+    claim
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+/// What [`read_stdin_within`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StdinRead {
+    /// Stdin reached its end inside the deadline: the whole payload.
+    Complete(String),
+    /// The deadline passed first: the bytes that had arrived.
+    TimedOut(Vec<u8>),
+    /// More than the cap arrived.
+    OverCap,
+    /// A read failed, or the payload is not UTF-8.
+    Failed,
+}
+
+/// Read `reader` until it ends, for at most `wait`. The reader runs on a thread
+/// of its own that hands over each chunk as it arrives, so a stdin nobody closes
+/// costs the wait and never the run, and the bytes read before the deadline are
+/// kept. The cap rule is [`read_bounded`]'s: over the cap is rejected, never cut.
+pub(crate) fn read_stdin_within<R>(mut reader: R, cap: u64, wait: std::time::Duration) -> StdinRead
+where
+    R: std::io::Read + Send + 'static,
+{
+    let deadline = std::time::Instant::now() + wait;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+    std::thread::spawn(move || {
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            let message = match reader.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => Ok(chunk[..n].to_vec()),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => Err(err),
+            };
+            let failed = message.is_err();
+            // The receiver is gone once the run has moved on.
+            if tx.send(message).is_err() || failed {
+                return;
+            }
+        }
+    });
+    let mut bytes = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Ok(chunk)) => {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() as u64 > cap {
+                    return StdinRead::OverCap;
+                }
+            }
+            Ok(Err(_)) => return StdinRead::Failed,
+            // The thread ended: the reader reached its end.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return String::from_utf8(bytes).map_or(StdinRead::Failed, StdinRead::Complete);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return StdinRead::TimedOut(bytes);
+            }
+        }
+    }
+}
+
+/// The text of `bytes` when it is one whole JSON object already: the writer
+/// sent everything and only never closed stdin, so the run can go on.
+fn whole_json_payload(bytes: Vec<u8>) -> Option<String> {
+    serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// How a [`send_to_socket_bounded_staged_at`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedSend {
+    Sent,
+    ConnectFailed(std::io::ErrorKind),
+    WriteFailed(std::io::ErrorKind),
+}
+
+/// The bounded send of [`send_to_socket_bounded`], with the stage the run is in
+/// and the time of the connect and of the write recorded as it goes.
+fn send_to_socket_bounded_staged_at(
+    path: &std::path::Path,
+    json: &str,
+    timeout: std::time::Duration,
+    stage: &StageCell,
+    times: &mut StageTimes,
+) -> BoundedSend {
+    stage.set(HookStage::Connect);
+    let started = std::time::Instant::now();
+    let connected = crate::platform::ipc::IpcClient::connect_timeout(path, timeout);
+    times.connect_ms = Some(elapsed_ms(started));
+    let mut stream = match connected {
+        Ok(stream) => stream,
+        Err(err) => return BoundedSend::ConnectFailed(err.kind()),
+    };
+    stage.set(HookStage::Write);
+    let started = std::time::Instant::now();
+    // A failure here leaves the stream blocking-without-deadline, which is the
+    // pre-#243 behaviour and no worse than not trying; the connect bound has
+    // already done the part that matters most.
+    let _ = stream.set_timeouts(timeout);
+    let msg = format!("{json}\n");
+    let written = stream
+        .write_all(msg.as_bytes())
+        .and_then(|()| stream.flush());
+    times.write_ms = Some(elapsed_ms(started));
+    match written {
+        Ok(()) => BoundedSend::Sent,
+        Err(err) => BoundedSend::WriteFailed(err.kind()),
+    }
+}
+
+/// The run's overall bound: a thread that calls `on_fire` when `budget` passes
+/// before [`Watchdog::cancel`] (or a drop) ends it.
+pub(crate) struct Watchdog {
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+/// Start a watchdog. When `budget` passes it takes the log claim and calls
+/// `on_fire(stage, won)` with the stage the run is in and whether this call won
+/// the claim, so the line is written once. Production's `on_fire` logs when it
+/// won and then exits 0; a test passes one that reports what it was given.
+pub(crate) fn arm_watchdog(
+    budget: std::time::Duration,
+    stage: StageCell,
+    claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_fire: impl FnOnce(HookStage, bool) + Send + 'static,
+) -> Watchdog {
+    let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        match cancelled.recv_timeout(budget) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // A message or a dropped sender: the run finished on its own.
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+        }
+        let won = claim_log(&claim);
+        on_fire(stage.get(), won);
+        false
+    });
+    Watchdog {
+        cancel: Some(cancel),
+        thread: Some(thread),
+    }
+}
+
+impl Watchdog {
+    /// End the watchdog and wait for its thread. `true` when it had not fired.
+    pub(crate) fn cancel(mut self) -> bool {
+        drop(self.cancel.take());
+        self.thread
+            .take()
+            .is_some_and(|thread| thread.join().unwrap_or(false))
+    }
+}
+
+/// What one `hook` run knows about itself, for its one `hook.log` line.
+struct HookRun {
+    started: std::time::Instant,
+    stage: StageCell,
+    claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    times: StageTimes,
+    class: crate::hook_log::HookClass,
+    event: String,
+    tool: String,
+    outcome: crate::hook_log::HookOutcome,
+    exit: u8,
+}
+
+impl HookRun {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            stage: StageCell::new(HookStage::Stdin),
+            claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            times: StageTimes::default(),
+            class: crate::hook_log::HookClass::Other,
+            event: "-".to_owned(),
+            tool: "-".to_owned(),
+            outcome: crate::hook_log::HookOutcome::Passthrough,
+            exit: 0,
+        }
+    }
+
+    /// The line as the run stands now. Command text and the payload never get
+    /// here: only the event and tool names do.
+    fn entry(&self, agent: &str) -> crate::hook_log::HookLogEntry {
+        crate::hook_log::HookLogEntry {
+            agent: agent.to_owned(),
+            event: self.event.clone(),
+            tool: self.tool.clone(),
+            class: self.class,
+            stdin_ms: self.times.stdin_ms,
+            build_ms: self.times.build_ms,
+            connect_ms: self.times.connect_ms,
+            write_ms: self.times.write_ms,
+            total_ms: elapsed_ms(self.started),
+            outcome: self.outcome,
+            exit: self.exit,
+        }
+    }
+
+    /// Arm the watchdog over what is left of `budget`. When it fires it logs
+    /// the stage the run stalled in (if the run had not logged yet) and exits
+    /// 0 — never 2 and never non-zero, which would block or fail the agent.
+    fn arm_watchdog(&self, agent: &str, budget: std::time::Duration) -> Watchdog {
+        let snapshot = self.entry(agent);
+        let started = self.started;
+        arm_watchdog(
+            budget.saturating_sub(started.elapsed()),
+            self.stage.clone(),
+            std::sync::Arc::clone(&self.claim),
+            move |stage, won| {
+                if won {
+                    crate::hook_log::record(&crate::hook_log::HookLogEntry {
+                        total_ms: elapsed_ms(started),
+                        outcome: crate::hook_log::HookOutcome::Watchdog(stage.log_stage()),
+                        exit: 0,
+                        ..snapshot
+                    });
+                }
+                std::process::exit(0);
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod status_hook_budget_tests {
     use super::*;
@@ -853,6 +1280,160 @@ mod status_hook_budget_tests {
             let looked_up = StatusHookBudgets::from_lookup(|_| Some(ignored.to_owned()));
             assert_eq!(looked_up, defaults, "{ignored:?} must not change a budget");
         }
+    }
+}
+
+#[cfg(test)]
+mod status_hook_bound_tests {
+    use super::*;
+    use spec::spec;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    /// A reader that hands over what a test sends it and then waits, like the
+    /// stdin of a writer that never closes it. It ends when the sender drops.
+    struct HeldOpen(mpsc::Receiver<Vec<u8>>);
+
+    impl std::io::Read for HeldOpen {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    fn arm_reporting(
+        budget: Duration,
+        stage: HookStage,
+        claim: &Arc<AtomicBool>,
+    ) -> (Watchdog, mpsc::Receiver<(HookStage, bool)>) {
+        let (tx, rx) = mpsc::channel();
+        let watchdog = arm_watchdog(
+            budget,
+            StageCell::new(stage),
+            Arc::clone(claim),
+            move |stage, won| {
+                let _ = tx.send((stage, won));
+            },
+        );
+        (watchdog, rx)
+    }
+
+    /// Scenario: A watchdog armed with a short budget fires its action exactly once, naming the stage the run was in and that it won the log claim, so the main path that finds the claim taken does not log a second line. A second watchdog armed after the main path took the claim fires with `won` false: it still ends the run, but writes no line.
+    #[spec("hooks/bound/007")]
+    #[test]
+    fn hooks_bound_007_the_watchdog_fires_once_and_the_claim_stops_a_double_finish() {
+        let claim = Arc::new(AtomicBool::new(false));
+        let (watchdog, fired) = arm_reporting(Duration::from_millis(20), HookStage::Write, &claim);
+        assert_eq!(
+            fired.recv_timeout(Duration::from_secs(5)),
+            Ok((HookStage::Write, true))
+        );
+        assert!(
+            !claim_log(&claim),
+            "the watchdog took the claim, so the main path must not log"
+        );
+        assert_eq!(
+            fired.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the action runs once"
+        );
+        assert!(!watchdog.cancel(), "a watchdog that fired reports it");
+
+        let claim = Arc::new(AtomicBool::new(false));
+        assert!(claim_log(&claim), "the first finisher takes the claim");
+        let (watchdog, fired) =
+            arm_reporting(Duration::from_millis(20), HookStage::Connect, &claim);
+        assert_eq!(
+            fired.recv_timeout(Duration::from_secs(5)),
+            Ok((HookStage::Connect, false)),
+            "a watchdog that lost the claim still fires but must not log"
+        );
+        assert!(!watchdog.cancel());
+    }
+
+    /// Scenario: A run that finishes normally cancels its watchdog long before the budget. The cancel returns at once and reports the watchdog had not fired, its action never runs, and the log claim is still free for the run's own line.
+    #[spec("hooks/bound/008")]
+    #[test]
+    fn hooks_bound_008_a_normal_finish_cancels_the_watchdog() {
+        let claim = Arc::new(AtomicBool::new(false));
+        let (watchdog, fired) = arm_reporting(Duration::from_secs(30), HookStage::Stdin, &claim);
+        let started = Instant::now();
+        assert!(watchdog.cancel(), "cancelled before it fired");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel waited for the budget"
+        );
+        assert_eq!(
+            fired.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the action never runs"
+        );
+        assert!(claim_log(&claim), "the run still owns its log line");
+    }
+
+    /// Scenario: The agent writes a whole JSON payload and never closes stdin. At the deadline the reader hands back the bytes it has, they parse as one whole object, and the run goes on with them. A reader that ends inside the deadline gives its payload as complete, and one past the cap is rejected.
+    #[spec("hooks/bound/009")]
+    #[test]
+    fn hooks_bound_009_a_whole_payload_is_kept_at_the_stdin_deadline() {
+        let payload = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#.to_vec();
+        let (tx, rx) = mpsc::channel();
+        tx.send(payload.clone()).expect("send the payload");
+        let started = Instant::now();
+        let read = read_stdin_within(HeldOpen(rx), 1024, Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let StdinRead::TimedOut(bytes) = read else {
+            panic!("a stdin that is never closed must time out, got {read:?}");
+        };
+        assert_eq!(
+            bytes, payload,
+            "the bytes read before the deadline are kept"
+        );
+        assert_eq!(
+            whole_json_payload(bytes).as_deref(),
+            Some(String::from_utf8(payload.clone()).expect("utf8").as_str())
+        );
+        drop(tx);
+
+        let read = read_stdin_within(
+            std::io::Cursor::new(payload.clone()),
+            1024,
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            read,
+            StdinRead::Complete(String::from_utf8(payload.clone()).expect("utf8"))
+        );
+        let read = read_stdin_within(std::io::Cursor::new(payload), 8, Duration::from_secs(5));
+        assert_eq!(read, StdinRead::OverCap);
+    }
+
+    /// Scenario: The agent writes half a JSON payload and never closes stdin. At the deadline the reader times out holding the half payload, which is not one whole JSON object, so the run does not go on with it; an empty stdin that never closes gives nothing to go on with either.
+    #[spec("hooks/bound/010")]
+    #[test]
+    fn hooks_bound_010_a_half_payload_times_out_at_the_stdin_deadline() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(br#"{"hook_event_name":"PreToolUse","tool_na"#.to_vec())
+            .expect("send half a payload");
+        let read = read_stdin_within(HeldOpen(rx), 1024, Duration::from_millis(150));
+        let StdinRead::TimedOut(bytes) = read else {
+            panic!("a half payload must time out, got {read:?}");
+        };
+        assert!(!bytes.is_empty());
+        assert_eq!(whole_json_payload(bytes), None);
+        drop(tx);
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let read = read_stdin_within(HeldOpen(rx), 1024, Duration::from_millis(100));
+        assert_eq!(read, StdinRead::TimedOut(Vec::new()));
+        assert_eq!(whole_json_payload(Vec::new()), None);
+        drop(tx);
     }
 }
 
@@ -2952,15 +3533,12 @@ fn send_to_socket_bounded_at(
     json: &str,
     timeout: std::time::Duration,
 ) -> Option<()> {
-    let mut stream = crate::platform::ipc::IpcClient::connect_timeout(path, timeout).ok()?;
-    // A failure here leaves the stream blocking-without-deadline, which is the
-    // pre-#243 behaviour and no worse than not trying; the connect bound has
-    // already done the part that matters most.
-    let _ = stream.set_timeouts(timeout);
-    let msg = format!("{json}\n");
-    stream.write_all(msg.as_bytes()).ok()?;
-    stream.flush().ok()?;
-    Some(())
+    let stage = StageCell::new(HookStage::Connect);
+    let mut times = StageTimes::default();
+    match send_to_socket_bounded_staged_at(path, json, timeout, &stage, &mut times) {
+        BoundedSend::Sent => Some(()),
+        BoundedSend::ConnectFailed(_) | BoundedSend::WriteFailed(_) => None,
+    }
 }
 
 /// A per-read/per-write **idle** timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO` on

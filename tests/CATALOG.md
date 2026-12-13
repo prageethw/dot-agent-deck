@@ -4973,6 +4973,34 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** the hook's behaviour when a budget runs out (`hooks/bound/011` to `013`).
 - **Platform coverage:** mac+linux+windows.
 
+##### hooks/bound/007 — The status-hook watchdog fires its action once at the budget, and the log claim stops a normal finish and the watchdog from both finishing the run (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a watchdog armed with a short budget calls its action once with the stage the run was in and `won` true, and the main path then finds the claim taken; a watchdog armed after the main path took the claim still fires but with `won` false; the cancel of a watchdog that fired reports it.
+- **Does not assert:** the process exit or the `hook.log` line the production action writes (`hooks/bound/013` runs the real binary).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/008 — A run that finishes normally cancels its watchdog at once and the watchdog's action never runs (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** the cancel of a watchdog armed with a 30 s budget returns in well under that, reports it had not fired, never runs the action, and leaves the log claim free for the run's own line.
+- **Does not assert:** that a held `PermissionRequest` arms no watchdog (`hooks/bound/015`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/009 — A payload that is already whole JSON when the stdin deadline passes is kept (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a reader that sends a whole object and never ends times out holding exactly those bytes, which parse as one object; a reader that ends inside the deadline gives its payload as complete; a payload over the cap is rejected.
+- **Does not assert:** the deadline of the real stdin (`hooks/bound/011`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/010 — Half a payload at the stdin deadline times out and is not kept (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a reader that sends half an object and never ends times out holding bytes that are not one whole JSON object, and a stdin that sends nothing times out with no bytes.
+- **Does not assert:** the exit code or the `hook.log` line of the real hook (`hooks/bound/011`).
+- **Platform coverage:** mac+linux+windows.
+
 ##### hooks/bound/011 — A status-only Claude Code hook whose stdin never closes ends with exit 0 at its stdin deadline and logs `outcome=stdin_timeout` (issue #874).
 - **Layer:** L2 subprocess (the built `dot-agent-deck hook --agent claude-code` run with the budget overrides; no PTY, no agent, no daemon).
 - **Agent:** none; the child's stdin is held open and nothing is written to it.
