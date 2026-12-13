@@ -480,3 +480,40 @@ fn hooks_bound_015_a_permission_request_is_not_cut_by_the_watchdog() {
     assert_eq!(field(&line, "outcome"), Some("passthrough"), "{line}");
     assert!(!line.contains("watchdog"), "{line}");
 }
+
+/// Scenario: A `StopFailure` with `error=rate_limit` makes the hook read the session transcript while it builds the event, and the transcript holds no API-error record, so the read is retried three times, 100 ms apart. With the watchdog budget set to 150 ms the watchdog fires inside that build, so the hook exits 0 and hook.log holds one `outcome=watchdog stage=build` line, with no daemon and no command text.
+#[spec("hooks/bound/016")]
+#[test]
+fn hooks_bound_016_a_slow_event_build_is_cut_by_the_watchdog() {
+    let temp = test_temp::tempdir().expect("create hook directory");
+    let transcript = temp.path().join("session.jsonl");
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").expect("write the transcript");
+    let payload = json!({
+        "session_id": SESSION,
+        "transcript_path": transcript,
+        "cwd": "/home/user/code/wt",
+        "permission_mode": "default",
+        "hook_event_name": "StopFailure",
+        "error": "rate_limit",
+    });
+    let mut child = hook_command(temp.path(), "150")
+        .spawn()
+        .expect("spawn hook");
+    let started = Instant::now();
+    let feeder = feed_stdin(&mut child, payload.to_string().into_bytes());
+
+    let finished = wait_with_guard(child, started);
+    let _ = feeder.join();
+
+    assert_exit_zero(&finished);
+    assert!(
+        finished.elapsed < WITHIN_BUDGET,
+        "the hook took {:?} to end while it built the event",
+        finished.elapsed
+    );
+    let line = only_hook_log_line(temp.path());
+    assert_log_shape(&line);
+    assert_eq!(field(&line, "event"), Some("StopFailure"), "{line}");
+    assert_eq!(field(&line, "outcome"), Some("watchdog"), "{line}");
+    assert_eq!(field(&line, "stage"), Some("build"), "{line}");
+}

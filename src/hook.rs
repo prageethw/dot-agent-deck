@@ -204,10 +204,39 @@ pub fn handle_hook(agent: &str) -> ExitCode {
     let code = handle_hook_inner(agent, &mut run);
     // Issue #874: every run leaves one line in `hook.log`. The watchdog of a
     // status-only run may have taken the claim first; it then logs and exits.
+    // The write is bounded too: a stalled filesystem cannot hold the exit.
     if claim_log(&run.claim) {
-        crate::hook_log::record(&run.entry(agent));
+        record_bounded(&run.entry(agent), HOOK_LOG_WAIT);
     }
     code
+}
+
+/// How long the last `hook.log` write may hold the process's exit (issue #874).
+/// The line is best effort: a write that is not done by then is given up.
+const HOOK_LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Write `entry` to `hook.log`, giving up after `max_wait`.
+fn record_bounded(entry: &crate::hook_log::HookLogEntry, max_wait: std::time::Duration) {
+    let entry = entry.clone();
+    record_bounded_with(move || crate::hook_log::record(&entry), max_wait);
+}
+
+/// Run `write` on a helper thread and wait for it at most `max_wait`; `true`
+/// when it finished in time. `O_NONBLOCK` does not bound a regular file's path
+/// lookup, rotation, open or write, so the bound is the wait itself: a write
+/// that has not finished is left to the process's exit, which ends the thread.
+pub(crate) fn record_bounded_with(
+    write: impl FnOnce() + Send + 'static,
+    max_wait: std::time::Duration,
+) -> bool {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("hook-log".to_owned())
+        .spawn(move || {
+            write();
+            let _ = done.send(());
+        });
+    spawned.is_ok() && finished.recv_timeout(max_wait).is_ok()
 }
 
 fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
@@ -256,6 +285,15 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
         .and_then(|payload| payload.get("hook_event_name"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+
+    // Issue #874: a status-only Claude Code event is bounded from here, before
+    // the event is built — a `StopFailure` reads its transcript while it is
+    // built. A run that turns out to announce, hold or carry a question
+    // disarms the watchdog below, so those stay outside it.
+    let mut watchdog = status_only_hook(agent, hook_event_name).then(|| {
+        run.class = HookClass::Status;
+        run.arm_watchdog(agent, budgets.budget)
+    });
 
     let Some(mut event) = hook_payload_event(agent, &input) else {
         run.outcome = HookOutcome::NoEvent;
@@ -308,6 +346,7 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
 
     if announce.is_some() {
         run.class = HookClass::Context;
+        disarm(&mut watchdog);
     }
 
     // PRD #1631: a Claude Code question the deck can answer through this hook
@@ -316,6 +355,7 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
         && let Some(held) = claude_held_question(&event, &input)
     {
         run.class = HookClass::Gated;
+        disarm(&mut watchdog);
         let reply = hold_question(&event, CLAUDE_HOLD_DEADLINE);
         if let Some(decision) = reply.as_ref().and_then(|reply| {
             crate::question::claude_decision(
@@ -337,18 +377,10 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
     // a bare event carrying either is applied as a plain status.
     if carries_question_metadata(&event) {
         run.class = HookClass::Gated;
+        disarm(&mut watchdog);
         send_question_unheld_at(&client_socket_path(), event, UNHELD_QUESTION_WAIT);
         return ExitCode::SUCCESS;
     }
-
-    // Issue #874: a status-only Claude Code event is the one send that is
-    // bounded. Anything that announced, held or carried a question has left
-    // above, so what is left here only reports status.
-    let bounded = announce.is_none() && status_only_hook(agent, hook_event_name);
-    let watchdog = bounded.then(|| {
-        run.class = HookClass::Status;
-        run.arm_watchdog(agent, budgets.budget)
-    });
 
     // PRD #1497: the turn's final reply, for the daemon's reading
     // subscribers. Read from the raw payload, so a reply of a strange shape
@@ -376,7 +408,7 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
     // The announce goes FIRST on the same connection (design §6.5): the daemon
     // reads one connection's lines in order, so it knows a native waiter is
     // coming before the Idle this SessionStart reports could ring the doorbell.
-    if bounded {
+    if let Some(watchdog) = watchdog {
         run.outcome = match send_to_socket_bounded_staged_at(
             &client_socket_path(),
             &json,
@@ -389,9 +421,7 @@ fn handle_hook_inner(agent: &str, run: &mut HookRun) -> ExitCode {
             BoundedSend::WriteFailed(kind) => HookOutcome::WriteFailed(kind),
         };
         run.stage.set(HookStage::Done);
-        if let Some(watchdog) = watchdog {
-            watchdog.cancel();
-        }
+        watchdog.cancel();
     } else {
         let _ = match announce {
             Some(announce) => send_lines_and_drain(&format!("{announce}\n{json}")),
@@ -1230,17 +1260,42 @@ impl HookRun {
             self.stage.clone(),
             std::sync::Arc::clone(&self.claim),
             move |stage, won| {
-                if won {
-                    crate::hook_log::record(&crate::hook_log::HookLogEntry {
-                        total_ms: elapsed_ms(started),
-                        outcome: crate::hook_log::HookOutcome::Watchdog(stage.log_stage()),
-                        exit: 0,
-                        ..snapshot
-                    });
-                }
-                std::process::exit(0);
+                on_watchdog_fire(
+                    won,
+                    move || {
+                        crate::hook_log::record(&crate::hook_log::HookLogEntry {
+                            total_ms: elapsed_ms(started),
+                            outcome: crate::hook_log::HookOutcome::Watchdog(stage.log_stage()),
+                            exit: 0,
+                            ..snapshot
+                        });
+                    },
+                    HOOK_LOG_WAIT,
+                    || std::process::exit(0),
+                );
             },
         )
+    }
+}
+
+/// End the watchdog's run: write its line when it won the claim, for at most
+/// `log_wait`, and then `exit`. The line can never hold the exit.
+pub(crate) fn on_watchdog_fire(
+    won: bool,
+    log: impl FnOnce() + Send + 'static,
+    log_wait: std::time::Duration,
+    exit: impl FnOnce(),
+) {
+    if won {
+        record_bounded_with(log, log_wait);
+    }
+    exit();
+}
+
+/// Take the watchdog away from a run that turned out not to be status-only.
+fn disarm(watchdog: &mut Option<Watchdog>) {
+    if let Some(watchdog) = watchdog.take() {
+        watchdog.cancel();
     }
 }
 
@@ -1434,6 +1489,98 @@ mod status_hook_bound_tests {
         assert_eq!(read, StdinRead::TimedOut(Vec::new()));
         assert_eq!(whole_json_payload(Vec::new()), None);
         drop(tx);
+    }
+
+    /// Scenario: The last hook.log write of a run is stuck, as on a stalled filesystem. The bounded write gives up at its wait and returns, well before the stuck write would, and a write that finishes in time is reported as finished.
+    #[spec("hooks/bound/017")]
+    #[test]
+    fn hooks_bound_017_a_stuck_log_write_cannot_hold_the_exit() {
+        let (release, held) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let finished = record_bounded_with(
+            move || {
+                let _ = held.recv();
+            },
+            Duration::from_millis(100),
+        );
+        assert!(!finished, "a stuck write must be given up");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the bounded write waited {:?} for a stuck write",
+            started.elapsed()
+        );
+        drop(release);
+
+        let (ran, ran_rx) = mpsc::channel();
+        assert!(
+            record_bounded_with(
+                move || {
+                    let _ = ran.send(());
+                },
+                Duration::from_secs(5)
+            ),
+            "a write that finishes in time is reported finished"
+        );
+        assert_eq!(ran_rx.try_recv(), Ok(()), "the write ran");
+    }
+
+    /// Scenario: The watchdog fires while its hook.log write is stuck. Its action still ends the run within the log wait, and a watchdog that lost the log claim ends the run without writing at all.
+    #[spec("hooks/bound/018")]
+    #[test]
+    fn hooks_bound_018_the_watchdog_exits_even_when_its_log_write_is_stuck() {
+        let claim = Arc::new(AtomicBool::new(false));
+        let (release, held) = mpsc::channel::<()>();
+        let (exited, exit_rx) = mpsc::channel();
+        let watchdog = arm_watchdog(
+            Duration::from_millis(20),
+            StageCell::new(HookStage::Build),
+            Arc::clone(&claim),
+            move |_stage, won| {
+                on_watchdog_fire(
+                    won,
+                    move || {
+                        let _ = held.recv();
+                    },
+                    Duration::from_millis(100),
+                    move || {
+                        let _ = exited.send(Instant::now());
+                    },
+                );
+            },
+        );
+        let armed = Instant::now();
+        let exit_at = exit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watchdog must end the run although its log write is stuck");
+        assert!(
+            exit_at.duration_since(armed) < Duration::from_secs(4),
+            "the exit waited {:?} on the stuck write",
+            exit_at.duration_since(armed)
+        );
+        assert!(!watchdog.cancel(), "the watchdog fired");
+        drop(release);
+
+        let (wrote, wrote_rx) = mpsc::channel();
+        let (exited, exit_rx) = mpsc::channel();
+        on_watchdog_fire(
+            false,
+            move || {
+                let _ = wrote.send(());
+            },
+            Duration::from_millis(100),
+            move || {
+                let _ = exited.send(());
+            },
+        );
+        assert_eq!(
+            exit_rx.try_recv(),
+            Ok(()),
+            "a watchdog that lost still exits"
+        );
+        assert!(
+            wrote_rx.try_recv().is_err(),
+            "a watchdog that lost the claim writes no line"
+        );
     }
 }
 

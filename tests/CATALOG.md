@@ -5050,6 +5050,27 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** the answer path of a held question (`tests/agent_questions.rs`), or the hold's own deadline.
 - **Platform coverage:** mac+linux.
 
+##### hooks/bound/016 — A status-only hook that is still building its event at the budget is cut by the watchdog, not left to the agent's timeout (issue #874).
+- **Layer:** L2 subprocess (the built hook binary; no daemon).
+- **Agent:** none; a Claude Code `StopFailure` with `error=rate_limit` whose transcript is a regular `.jsonl` file with no API-error record, so the hook re-reads it three times 100 ms apart while it builds the event; the watchdog budget is shortened to 150 ms.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `event=StopFailure`, `outcome=watchdog`, `stage=build` and `exit=0`.
+- **Does not assert:** a transcript on a stalled filesystem (a named pipe cannot stand in: the transcript read opens it non-blocking and refuses anything but a regular file); the exact watchdog instant.
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/017 — A hook.log write that never finishes cannot hold the hook's exit: the bounded write gives up at its wait (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a write that blocks until released is given up after the wait and the call reports it did not finish, in far less than the time the write would take; a write that finishes inside the wait is reported finished and has run.
+- **Does not assert:** the real filesystem path of `hook.log` (`hooks/bound/001` to `005`) or the process exit.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/018 — A watchdog that fires while its hook.log write is stuck still ends the run within the log wait (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a watchdog that won the log claim and whose write never finishes still calls its exit within seconds; a watchdog that lost the claim exits without calling its write at all.
+- **Does not assert:** the real `process::exit` or the production line (`hooks/bound/013` and `hooks/bound/016` run the real binary).
+- **Platform coverage:** mac+linux+windows.
+
 #### hooks/stale
 
 ##### hooks/stale/001 — The notice names the agents, binary, versions and remedy, keeping the agents and both versions at 60 columns.
