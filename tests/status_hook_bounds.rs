@@ -435,7 +435,11 @@ fn hooks_bound_014_a_live_daemon_gets_the_event_unchanged() {
     let event: Value = serde_json::from_str(lines[0]).expect("parse the delivered AgentEvent");
     assert_eq!(event["event_type"], json!("tool_start"), "{event}");
     assert_eq!(event["tool_name"], json!("Bash"), "{event}");
-    assert_eq!(event["tool_use_id"], json!(TOOL_USE_ID), "{event}");
+    assert_eq!(
+        event["metadata"]["tool_use_id"],
+        json!(TOOL_USE_ID),
+        "{event}"
+    );
     assert_eq!(event["metadata"]["bash_command"], json!(command), "{event}");
 
     let line = only_hook_log_line(temp.path());
