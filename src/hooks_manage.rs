@@ -1171,7 +1171,10 @@ fn install_impl_in(
                     // command, so the deck's status handler in a rule the user
                     // shares would never gain the `timeout`. Write the deck's
                     // keys on that one handler, as the waiter does below, and
-                    // leave every other handler in the rule as it is.
+                    // leave every other handler in the rule as it is. The
+                    // status handler is never `async` (Claude Code does not
+                    // enforce `timeout` on an async hook), so an `async` key on
+                    // it is removed too.
                     if let Some(handler) = rules[rule_idx]
                         .get_mut("hooks")
                         .and_then(Value::as_array_mut)
@@ -1184,6 +1187,7 @@ fn install_impl_in(
                                 handler.insert(key, value);
                             }
                         }
+                        handler.remove("async");
                     }
                 }
             }
@@ -2568,6 +2572,75 @@ mod tests {
         assert_eq!(rules[0]["hooks"].as_array().expect("handlers").len(), 2);
         let again = settings.clone();
         install_impl_gated(&mut settings, &binary, gates);
+        assert_eq!(settings, again, "a second install changes nothing");
+    }
+
+    /// Scenario: A deck handler of a status-only hook that carries `"async":
+    /// true` is made synchronous by a refresh, because Claude Code does not
+    /// enforce `timeout` on an async hook. In a rule the user shares, only the
+    /// deck's handler loses the key and gains `timeout` 10 while the user's
+    /// handler keeps every byte; a rule holding only the deck's handler loses
+    /// it too; a second install changes nothing.
+    #[spec("hooks/install/030")]
+    #[test]
+    fn hooks_install_030_a_refresh_removes_an_async_flag_from_the_deck_handler() {
+        let gates = ClaudeHookGates {
+            stop_failure: true,
+            permission_request: true,
+            post_tool_use_failure: true,
+            async_rewake: true,
+        };
+        let binary = crate::test_paths::abs("/opt/deck/dot-agent-deck");
+        let status = hook_command(&binary);
+        let user_handler = serde_json::json!({
+            "type": "command",
+            "command": "logger tool",
+            "async": true,
+            "timeout": 99,
+            "statusMessage": "logging"
+        });
+        let user_bytes = serde_json::to_string(&user_handler).expect("serialise");
+        let mut settings = serde_json::json!({"hooks": {
+            // (a) A rule the user shares, the deck's handler flagged async.
+            "PreToolUse": [{"matcher": "Bash", "hooks": [
+                user_handler.clone(),
+                {"type": "command", "command": status.clone(), "async": true}
+            ]}],
+            // (b) A rule holding only the deck's handler, flagged async.
+            "PostToolUse": [{"hooks": [
+                {"type": "command", "command": status.clone(), "async": true}
+            ]}]
+        }});
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(outcome.installed.contains(&"PreToolUse"));
+        assert!(outcome.installed.contains(&"PostToolUse"));
+
+        let shared = settings["hooks"]["PreToolUse"].as_array().expect("rules");
+        assert_eq!(shared.len(), 1, "the deck did not add a rule");
+        assert_eq!(shared[0]["matcher"], "Bash");
+        let handlers = shared[0]["hooks"].as_array().expect("handlers");
+        assert_eq!(handlers.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&handlers[0]).expect("serialise"),
+            user_bytes,
+            "the user's handler keeps every byte, its own async included"
+        );
+        assert_eq!(handlers[1]["command"], status);
+        assert_eq!(handlers[1]["timeout"], 10);
+        assert!(handlers[1].get("async").is_none(), "shared: not async");
+
+        let own = settings["hooks"]["PostToolUse"].as_array().expect("rules");
+        assert_eq!(own.len(), 1, "one deck rule");
+        let handler = &own[0]["hooks"][0];
+        assert_eq!(handler["command"], status);
+        assert_eq!(handler["timeout"], 10);
+        assert!(handler.get("async").is_none(), "deck-only: not async");
+
+        // (c) A second install changes nothing.
+        let again = settings.clone();
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(!outcome.installed.contains(&"PreToolUse"));
+        assert!(!outcome.installed.contains(&"PostToolUse"));
         assert_eq!(settings, again, "a second install changes nothing");
     }
 

@@ -4943,6 +4943,13 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** a real `~/.claude/settings.json` (the test works on an in-memory object); the other eight events (they share the one code path `hooks/install/028` pins).
 - **Platform coverage:** mac+linux.
 
+##### hooks/install/030 — A refresh removes an `async` flag from the deck's status handler of a status-only hook, so the `timeout` takes effect, and leaves a user's own handler untouched (issue #874).
+- **Layer:** as `hooks/install/028`.
+- **Agent:** none.
+- **Asserts:** in a `PreToolUse` rule that holds a user's handler (with its own `async`, `timeout` and `statusMessage`) and the deck's handler flagged `"async": true`, the deck's handler ends with `"timeout": 10` and no `async`, the user's handler serialises to the same bytes, and the rule's `matcher`, the handler order and the rule count are unchanged; in a `PostToolUse` rule holding only the deck's handler flagged `"async": true`, the handler also ends with `"timeout": 10` and no `async`; a second install reports neither event installed and leaves the settings equal.
+- **Does not assert:** that a real Claude Code ignores `timeout` on an async hook; the other seven status-only events (they share the one code path `hooks/install/028` pins).
+- **Platform coverage:** mac+linux.
+
 #### hooks/bound
 
 ##### hooks/bound/001 — A hook.log line holds the fixed keys in the fixed order, with `-` for a stage not reached and `slow=1` from 2 s (issue #874).
