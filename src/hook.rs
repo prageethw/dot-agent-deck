@@ -748,6 +748,114 @@ pub fn extract_opencode_turn_reply(payload: &Value) -> Option<crate::daemon_prot
 /// hook exits [observed on 0.160.0].
 const UNHELD_QUESTION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a status-only Claude Code hook waits for its payload on stdin
+/// before it gives up and exits 0 (issue #874).
+pub const STATUS_HOOK_STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a status-only hook waits to connect to the daemon, and the idle
+/// timeout of each write to it (issue #874).
+pub const STATUS_HOOK_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// The overall watchdog of a status-only hook run: the backstop that ends the
+/// run with exit 0 when a stage stalls, kept below the agent's own timeout
+/// (issue #874).
+pub const STATUS_HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+/// A run that takes at least this long is marked `slow=1` in `hook.log`.
+pub const STATUS_HOOK_SLOW_RUN: std::time::Duration = std::time::Duration::from_secs(2);
+/// The `timeout` (seconds) written onto the deck's status-only hook entries in
+/// the agent's settings: Claude Code kills a hook at this point and reports a
+/// failure, so [`STATUS_HOOK_BUDGET`] must end the run first.
+pub const STATUS_HOOK_TIMEOUT_SECS: u64 = 10;
+
+// The watchdog ends the run before the agent kills it, and the three steps
+// (stdin, connect, one write) fit inside the watchdog's budget.
+const _: () = assert!(STATUS_HOOK_BUDGET.as_secs() < STATUS_HOOK_TIMEOUT_SECS);
+const _: () = assert!(
+    STATUS_HOOK_STDIN_WAIT.as_millis() + 2 * STATUS_HOOK_SEND_TIMEOUT.as_millis()
+        <= STATUS_HOOK_BUDGET.as_millis()
+);
+
+/// The test override that shortens [`STATUS_HOOK_STDIN_WAIT`], in milliseconds.
+const ENV_HOOK_STDIN_MS: &str = "DOT_AGENT_DECK_HOOK_STDIN_MS";
+/// The test override that shortens [`STATUS_HOOK_SEND_TIMEOUT`], in milliseconds.
+const ENV_HOOK_SEND_MS: &str = "DOT_AGENT_DECK_HOOK_SEND_MS";
+/// The test override that shortens [`STATUS_HOOK_BUDGET`], in milliseconds.
+const ENV_HOOK_BUDGET_MS: &str = "DOT_AGENT_DECK_HOOK_BUDGET_MS";
+
+/// The three budgets of a status-only hook run, after the test overrides.
+/// An override can only SHORTEN a budget (the smaller of it and the constant;
+/// zero or unparsable is ignored), so no setting can push the hook past the
+/// agent's own timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusHookBudgets {
+    /// The wait for the payload on stdin.
+    pub stdin: std::time::Duration,
+    /// The connect timeout and the idle timeout of each write.
+    pub send: std::time::Duration,
+    /// The overall watchdog.
+    pub budget: std::time::Duration,
+}
+
+impl StatusHookBudgets {
+    /// The budgets from the process environment, read once per run.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// The budgets over an environment lookup, so tests need not touch the
+    /// process environment.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let shortened = |default: std::time::Duration, name: &str| match get(name)
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            Some(ms) if ms > 0 => default.min(std::time::Duration::from_millis(ms)),
+            _ => default,
+        };
+        Self {
+            stdin: shortened(STATUS_HOOK_STDIN_WAIT, ENV_HOOK_STDIN_MS),
+            send: shortened(STATUS_HOOK_SEND_TIMEOUT, ENV_HOOK_SEND_MS),
+            budget: shortened(STATUS_HOOK_BUDGET, ENV_HOOK_BUDGET_MS),
+        }
+    }
+}
+
+#[cfg(test)]
+mod status_hook_budget_tests {
+    use super::*;
+    use spec::spec;
+    use std::time::Duration;
+
+    /// Scenario: Resolve the status-hook budgets with no override, with overrides that are shorter, and with overrides that are longer, zero, negative, empty or not numbers. A shorter override takes effect for its own budget only; every other value leaves the default, so a setting can never push the hook past the agent's 10 second timeout.
+    #[spec("hooks/bound/006")]
+    #[test]
+    fn hooks_bound_006_overrides_only_shorten_a_budget() {
+        let with = |pairs: &'static [(&'static str, &'static str)]| {
+            StatusHookBudgets::from_lookup(move |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let defaults = with(&[]);
+        assert_eq!(defaults.stdin, Duration::from_secs(2));
+        assert_eq!(defaults.send, Duration::from_secs(3));
+        assert_eq!(defaults.budget, Duration::from_secs(8));
+        assert!(STATUS_HOOK_BUDGET.as_secs() < STATUS_HOOK_TIMEOUT_SECS);
+
+        let shorter = with(&[(ENV_HOOK_STDIN_MS, "300"), (ENV_HOOK_BUDGET_MS, " 1500 ")]);
+        assert_eq!(shorter.stdin, Duration::from_millis(300));
+        assert_eq!(
+            shorter.send, defaults.send,
+            "an unset override leaves its budget alone"
+        );
+        assert_eq!(shorter.budget, Duration::from_millis(1500));
+
+        for ignored in ["9999999", "0", "-5", "", "soon", "1.5"] {
+            let looked_up = StatusHookBudgets::from_lookup(|_| Some(ignored.to_owned()));
+            assert_eq!(looked_up, defaults, "{ignored:?} must not change a budget");
+        }
+    }
+}
+
 /// Whether `event` raises a question or reports one answered — the metadata
 /// the daemon accepts only from a message its provenance gate attested.
 fn carries_question_metadata(event: &AgentEvent) -> bool {

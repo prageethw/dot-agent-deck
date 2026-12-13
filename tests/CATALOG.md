@@ -4931,6 +4931,48 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 
 #### hooks/bound
 
+##### hooks/bound/001 — A hook.log line holds the fixed keys in the fixed order, with `-` for a stage not reached and `slow=1` from 2 s (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** the exact line for a sent run and for a run the watchdog cut (`outcome=watchdog stage=write ... slow=1`), millisecond UTC time, and `connect_failed:<io kind>` for a failed connect.
+- **Does not assert:** that the hook calls the writer (`hooks/bound/011` to `015` run the real binary).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/002 — A hook.log line is one line of at most 512 bytes whatever the names or timings are (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** names of 10,000 characters with spaces, newlines and non-ASCII text give one newline-ended line of at most 512 bytes; `agent`, `event` and `tool` are cut to 64 bytes of `[A-Za-z0-9_.:-]` with no space; an over-long text is cut and still ends with one newline.
+- **Does not assert:** the line of a real hook run.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/003 — Command text, prompt and the other payload fields cannot reach hook.log (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** a payload carrying a marker in the Bash command, description, prompt, turn reply, working directory, session id and transcript path gives a line and a file without the marker, because the log takes only `hook_event_name` and `tool_name` from it; a missing or non-string name is `-`.
+- **Does not assert:** that the hook feeds the writer only through `payload_labels` (`hooks/bound/011` to `015` check the real binary's file).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/004 — hook.log rotates to one `hook.log.1` at 1 MiB and is created owner-only (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** a file one byte under the cap takes the next line without rotating; at the cap the file moves to `hook.log.1` and a fresh `hook.log` holds only the new line; a second rotation replaces the old `.1`; a created file has mode 0600 on Unix.
+- **Does not assert:** two hooks rotating at the same instant, where a few lines may be lost.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/005 — The hook.log destination follows `DOT_AGENT_DECK_LOG`, and an unusable destination is swallowed (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** an explicit log path puts `hook.log` in its parent; unset, empty, `1` and a bare file name use the state directory; a missing directory, a parent that is a regular file and a symlink at the path write nothing, panic nowhere, and leave the symlink's target unwritten.
+- **Does not assert:** the state directory's creation, or the test-process write guard (`config_write_guard` tests).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/006 — The status-hook budgets are 2 s, 3 s and 8 s, and a test override can only shorten one (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** the defaults and the 8 s budget being below the 10 s agent timeout; a shorter millisecond override takes effect for its own budget only; a longer, zero, negative, empty or non-numeric override leaves the default.
+- **Does not assert:** the hook's behaviour when a budget runs out (`hooks/bound/011` to `013`).
+- **Platform coverage:** mac+linux+windows.
+
 ##### hooks/bound/011 — A status-only Claude Code hook whose stdin never closes ends with exit 0 at its stdin deadline and logs `outcome=stdin_timeout` (issue #874).
 - **Layer:** L2 subprocess (the built `dot-agent-deck hook --agent claude-code` run with the budget overrides; no PTY, no agent, no daemon).
 - **Agent:** none; the child's stdin is held open and nothing is written to it.
