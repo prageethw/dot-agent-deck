@@ -4929,6 +4929,155 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** the 1.x TUI half and `tui.json` across the switch (unit-tested in `opencode_alternating_generations_rewrite_nothing`); that a real OpenCode 2 reloads on a rewrite; an in-place rewrite of the binary that keeps size, mtime and inode; a version change between two spawns of the same running agent; a daemon of another template revision (`an_older_deck_never_downgrades_a_newer_template`).
 - **Platform coverage:** mac+linux.
 
+##### hooks/install/028 — The nine status-only Claude Code hooks are installed with a 10-second `timeout`, and no other hook changes (issue #874).
+- **Layer:** L1/fast unit (`src/hooks_manage.rs`, `install_impl_gated` against an in-memory settings object).
+- **Agent:** none.
+- **Asserts:** a fresh install with every gate on gives `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PreCompact`, `SubagentStart`, `SubagentStop`, `StopFailure` and `SessionEnd` one deck rule each whose status handler has `"timeout": 10` (the hook's own `STATUS_HOOK_TIMEOUT_SECS`) and no `async`; the `SessionStart`, `UserPromptSubmit` and `Stop` status handlers have no `timeout`; `PermissionRequest` keeps its 3600; the two waiters keep `asyncRewake` and their 86400.
+- **Does not assert:** that a real Claude Code accepts or honours the key; the hook's own bounds (`hooks/bound/*`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/install/029 — A refresh adds the timeout to a status-only hook written without one, keeps a matching hand edit, and leaves a user's own handler in a shared rule untouched (issue #874).
+- **Layer:** as `hooks/install/028`.
+- **Agent:** none.
+- **Asserts:** an older deck-only `PreToolUse` rule with no `timeout` gains `"timeout": 10` and is reported installed; a second install with the value already there reports it skipped and leaves the settings equal; a different value (600) on the deck's own handler is set back to 10; in a rule that holds a user's handler (with its own `timeout` and `statusMessage`) and the deck's, the deck's handler gains `"timeout": 10`, the user's handler, the rule's `matcher` and the rule count are unchanged, and a second install changes nothing.
+- **Does not assert:** a real `~/.claude/settings.json` (the test works on an in-memory object); the other eight events (they share the one code path `hooks/install/028` pins).
+- **Platform coverage:** mac+linux.
+
+##### hooks/install/030 — A refresh removes an `async` flag from the deck's status handler of a status-only hook, so the `timeout` takes effect, and leaves a user's own handler untouched (issue #874).
+- **Layer:** as `hooks/install/028`.
+- **Agent:** none.
+- **Asserts:** in a `PreToolUse` rule that holds a user's handler (with its own `async`, `timeout` and `statusMessage`) and the deck's handler flagged `"async": true`, the deck's handler ends with `"timeout": 10` and no `async`, the user's handler serialises to the same bytes, and the rule's `matcher`, the handler order and the rule count are unchanged; in a `PostToolUse` rule holding only the deck's handler flagged `"async": true`, the handler also ends with `"timeout": 10` and no `async`; a second install reports neither event installed and leaves the settings equal.
+- **Does not assert:** that a real Claude Code ignores `timeout` on an async hook; the other seven status-only events (they share the one code path `hooks/install/028` pins).
+- **Platform coverage:** mac+linux.
+
+#### hooks/bound
+
+##### hooks/bound/001 — A hook.log line holds the fixed keys in the fixed order, with `-` for a stage not reached and `slow=1` from 2 s (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** the exact line for a sent run and for a run the watchdog cut (`outcome=watchdog stage=write ... slow=1`), millisecond UTC time, and `connect_failed:<io kind>` for a failed connect.
+- **Does not assert:** that the hook calls the writer (`hooks/bound/011` to `015` run the real binary).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/002 — A hook.log line is one line of at most 512 bytes whatever the names or timings are (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** names of 10,000 characters with spaces, newlines and non-ASCII text give one newline-ended line of at most 512 bytes; `agent`, `event` and `tool` are cut to 64 bytes of `[A-Za-z0-9_.:-]` with no space; an over-long text is cut and still ends with one newline.
+- **Does not assert:** the line of a real hook run.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/003 — Command text, prompt and the other payload fields cannot reach hook.log (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** a payload carrying a marker in the Bash command, description, prompt, turn reply, working directory, session id and transcript path gives a line and a file without the marker, because the log takes only `hook_event_name` and `tool_name` from it; a missing or non-string name is `-`.
+- **Does not assert:** that the hook feeds the writer only through `payload_labels` (`hooks/bound/011` to `015` check the real binary's file).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/004 — hook.log rotates to one `hook.log.1` at 1 MiB and is created owner-only (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** a file one byte under the cap takes the next line without rotating; at the cap the file moves to `hook.log.1` and a fresh `hook.log` holds only the new line; a second rotation replaces the old `.1`; a created file has mode 0600 on Unix.
+- **Does not assert:** two hooks rotating at the same instant, where a few lines may be lost.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/005 — The hook.log destination follows `DOT_AGENT_DECK_LOG`, and an unusable destination is swallowed (issue #874).
+- **Layer:** L1 unit (src/hook_log.rs).
+- **Agent:** none.
+- **Asserts:** an explicit log path puts `hook.log` in its parent; unset, empty, `1` and a bare file name use the state directory; a missing directory, a parent that is a regular file and a symlink at the path write nothing, panic nowhere, and leave the symlink's target unwritten.
+- **Does not assert:** the state directory's creation, or the test-process write guard (`config_write_guard` tests).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/006 — The status-hook budgets are 2 s, 3 s and 8 s, and a test override can only shorten one (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** the defaults and the 8 s budget being below the 10 s agent timeout; a shorter millisecond override takes effect for its own budget only; a longer, zero, negative, empty or non-numeric override leaves the default.
+- **Does not assert:** the hook's behaviour when a budget runs out (`hooks/bound/011` to `013`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/007 — The status-hook watchdog fires its action once at the budget, and the log claim stops a normal finish and the watchdog from both finishing the run (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a watchdog armed with a short budget calls its action once with the stage the run was in and `won` true, and the main path then finds the claim taken; a watchdog armed after the main path took the claim still fires but with `won` false; the cancel of a watchdog that fired reports it.
+- **Does not assert:** the process exit or the `hook.log` line the production action writes (`hooks/bound/013` runs the real binary).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/008 — A run that finishes normally cancels its watchdog at once and the watchdog's action never runs (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** the cancel of a watchdog armed with a 30 s budget returns in well under that, reports it had not fired, never runs the action, and leaves the log claim free for the run's own line.
+- **Does not assert:** that a held `PermissionRequest` arms no watchdog (`hooks/bound/015`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/009 — A payload that is already whole JSON when the stdin deadline passes is kept (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a reader that sends a whole object and never ends times out holding exactly those bytes, which parse as one object; a reader that ends inside the deadline gives its payload as complete; a payload over the cap is rejected.
+- **Does not assert:** the deadline of the real stdin (`hooks/bound/011`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/010 — Half a payload at the stdin deadline times out and is not kept (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a reader that sends half an object and never ends times out holding bytes that are not one whole JSON object, and a stdin that sends nothing times out with no bytes.
+- **Does not assert:** the exit code or the `hook.log` line of the real hook (`hooks/bound/011`).
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/011 — A status-only Claude Code hook whose stdin never closes ends with exit 0 at its stdin deadline and logs `outcome=stdin_timeout` (issue #874).
+- **Layer:** L2 subprocess (the built `dot-agent-deck hook --agent claude-code` run with the budget overrides; no PTY, no agent, no daemon).
+- **Agent:** none; the child's stdin is held open and nothing is written to it.
+- **Asserts:** exit code 0 (never 2) in under 2.5 s, with the test's own 20 s guard that kills a hung hook; a single `hook.log` line next to the `DOT_AGENT_DECK_LOG` path with `outcome=stdin_timeout`, `exit=0` and no command text.
+- **Does not assert:** the exact stdin deadline, or what a payload that arrives before the deadline does (`hooks/bound/014`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/012 — A daemon that accepts the connection and never reads cannot hold a status-only hook; the hook exits 0 and logs `write_failed` (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon on a temp Unix socket).
+- **Agent:** none; a `PreToolUse` Bash payload whose command is 1 MiB, so every socket buffer fills.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `outcome=write_failed:<io kind>` and `exit=0`; the command's marker text is not in `hook.log`.
+- **Does not assert:** which I/O error kind the platform reports, or the connect-stage bound (a full accept queue is covered by a unit test on Linux only).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/013 — A daemon that reads slowly but steadily is cut by the overall watchdog, not by the per-write idle timeout (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon on a temp Unix socket).
+- **Agent:** none; a 1 MiB `PreToolUse` Bash payload; the daemon reads 64 KiB every 400 ms, inside the 500 ms idle timeout.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `outcome=watchdog stage=write` and `exit=0`; no command text in `hook.log`.
+- **Does not assert:** the exact watchdog instant, or an 8 s production budget (the test shortens it with `DOT_AGENT_DECK_HOOK_BUDGET_MS`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/014 — A live daemon receives the status event unchanged and the hook exits 0 with `outcome=sent` (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon that reads the line).
+- **Agent:** none; a `PreToolUse` Bash payload.
+- **Asserts:** one connection carrying one event line with `event_type` `tool_start`, the tool name, the tool use id and the `bash_command` metadata equal to the payload's; exit code 0; one `hook.log` line with `outcome=sent` and no command text.
+- **Does not assert:** other event types, or the daemon's handling of the event.
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/015 — A `PermissionRequest` that the hook holds is not cut by the status-hook watchdog (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon that closes the connection after 800 ms without a reply).
+- **Agent:** none; the captured Claude Code `PermissionRequest` payload for a Bash command, with the watchdog budget shortened to 200 ms.
+- **Asserts:** exit code 0 after at least 800 ms, so the 200 ms watchdog did not fire; one `hook.log` line with `class=gated` and `outcome=passthrough`, and no `watchdog` in it.
+- **Does not assert:** the answer path of a held question (`tests/agent_questions.rs`), or the hold's own deadline.
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/016 — A status-only hook that is still building its event at the budget is cut by the watchdog, not left to the agent's timeout (issue #874).
+- **Layer:** L2 subprocess (the built hook binary; no daemon).
+- **Agent:** none; a Claude Code `StopFailure` with `error=rate_limit` whose transcript is a regular `.jsonl` file with no API-error record, so the hook re-reads it three times 100 ms apart while it builds the event; the watchdog budget is shortened to 150 ms.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `event=StopFailure`, `outcome=watchdog`, `stage=build` and `exit=0`.
+- **Does not assert:** a transcript on a stalled filesystem (a named pipe cannot stand in: the transcript read opens it non-blocking and refuses anything but a regular file); the exact watchdog instant.
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/017 — A hook.log write that never finishes cannot hold the hook's exit: the bounded write gives up at its wait (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a write that blocks until released is given up after the wait and the call reports it did not finish, in far less than the time the write would take; a write that finishes inside the wait is reported finished and has run.
+- **Does not assert:** the real filesystem path of `hook.log` (`hooks/bound/001` to `005`) or the process exit.
+- **Platform coverage:** mac+linux+windows.
+
+##### hooks/bound/018 — A watchdog that fires while its hook.log write is stuck still ends the run within the log wait (issue #874).
+- **Layer:** L1 unit (src/hook.rs).
+- **Agent:** none.
+- **Asserts:** a watchdog that won the log claim and whose write never finishes still calls its exit within seconds; a watchdog that lost the claim exits without calling its write at all.
+- **Does not assert:** the real `process::exit` or the production line (`hooks/bound/013` and `hooks/bound/016` run the real binary).
+- **Platform coverage:** mac+linux+windows.
+
 #### hooks/stale
 
 ##### hooks/stale/001 — The notice names the agents, binary, versions and remedy, keeping the agents and both versions at 60 columns.
