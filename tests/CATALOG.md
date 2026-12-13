@@ -4929,6 +4929,43 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** the 1.x TUI half and `tui.json` across the switch (unit-tested in `opencode_alternating_generations_rewrite_nothing`); that a real OpenCode 2 reloads on a rewrite; an in-place rewrite of the binary that keeps size, mtime and inode; a version change between two spawns of the same running agent; a daemon of another template revision (`an_older_deck_never_downgrades_a_newer_template`).
 - **Platform coverage:** mac+linux.
 
+#### hooks/bound
+
+##### hooks/bound/011 — A status-only Claude Code hook whose stdin never closes ends with exit 0 at its stdin deadline and logs `outcome=stdin_timeout` (issue #874).
+- **Layer:** L2 subprocess (the built `dot-agent-deck hook --agent claude-code` run with the budget overrides; no PTY, no agent, no daemon).
+- **Agent:** none; the child's stdin is held open and nothing is written to it.
+- **Asserts:** exit code 0 (never 2) in under 2.5 s, with the test's own 20 s guard that kills a hung hook; a single `hook.log` line next to the `DOT_AGENT_DECK_LOG` path with `outcome=stdin_timeout`, `exit=0` and no command text.
+- **Does not assert:** the exact stdin deadline, or what a payload that arrives before the deadline does (`hooks/bound/014`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/012 — A daemon that accepts the connection and never reads cannot hold a status-only hook; the hook exits 0 and logs `write_failed` (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon on a temp Unix socket).
+- **Agent:** none; a `PreToolUse` Bash payload whose command is 1 MiB, so every socket buffer fills.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `outcome=write_failed:<io kind>` and `exit=0`; the command's marker text is not in `hook.log`.
+- **Does not assert:** which I/O error kind the platform reports, or the connect-stage bound (a full accept queue is covered by a unit test on Linux only).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/013 — A daemon that reads slowly but steadily is cut by the overall watchdog, not by the per-write idle timeout (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon on a temp Unix socket).
+- **Agent:** none; a 1 MiB `PreToolUse` Bash payload; the daemon reads 64 KiB every 400 ms, inside the 500 ms idle timeout.
+- **Asserts:** exit code 0 in under 2.5 s with the 20 s guard; one `hook.log` line with `outcome=watchdog stage=write` and `exit=0`; no command text in `hook.log`.
+- **Does not assert:** the exact watchdog instant, or an 8 s production budget (the test shortens it with `DOT_AGENT_DECK_HOOK_BUDGET_MS`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/014 — A live daemon receives the status event unchanged and the hook exits 0 with `outcome=sent` (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon that reads the line).
+- **Agent:** none; a `PreToolUse` Bash payload.
+- **Asserts:** one connection carrying one event line with `event_type` `tool_start`, the tool name, the tool use id and the `bash_command` metadata equal to the payload's; exit code 0; one `hook.log` line with `outcome=sent` and no command text.
+- **Does not assert:** other event types, or the daemon's handling of the event.
+- **Platform coverage:** mac+linux.
+
+##### hooks/bound/015 — A `PermissionRequest` that the hook holds is not cut by the status-hook watchdog (issue #874).
+- **Layer:** L2 subprocess (the built hook binary against a fake daemon that closes the connection after 800 ms without a reply).
+- **Agent:** none; the captured Claude Code `PermissionRequest` payload for a Bash command, with the watchdog budget shortened to 200 ms.
+- **Asserts:** exit code 0 after at least 800 ms, so the 200 ms watchdog did not fire; one `hook.log` line with `class=gated` and `outcome=passthrough`, and no `watchdog` in it.
+- **Does not assert:** the answer path of a held question (`tests/agent_questions.rs`), or the hold's own deadline.
+- **Platform coverage:** mac+linux.
+
 #### hooks/stale
 
 ##### hooks/stale/001 — The notice names the agents, binary, versions and remedy, keeping the agents and both versions at 60 columns.
