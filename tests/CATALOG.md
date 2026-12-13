@@ -4929,6 +4929,20 @@ The per-agent prompt keys the deck serves for voice control of the open agent's 
 - **Does not assert:** the 1.x TUI half and `tui.json` across the switch (unit-tested in `opencode_alternating_generations_rewrite_nothing`); that a real OpenCode 2 reloads on a rewrite; an in-place rewrite of the binary that keeps size, mtime and inode; a version change between two spawns of the same running agent; a daemon of another template revision (`an_older_deck_never_downgrades_a_newer_template`).
 - **Platform coverage:** mac+linux.
 
+##### hooks/install/028 — The nine status-only Claude Code hooks are installed with a 10-second `timeout`, and no other hook changes (issue #874).
+- **Layer:** L1/fast unit (`src/hooks_manage.rs`, `install_impl_gated` against an in-memory settings object).
+- **Agent:** none.
+- **Asserts:** a fresh install with every gate on gives `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PreCompact`, `SubagentStart`, `SubagentStop`, `StopFailure` and `SessionEnd` one deck rule each whose status handler has `"timeout": 10` (the hook's own `STATUS_HOOK_TIMEOUT_SECS`) and no `async`; the `SessionStart`, `UserPromptSubmit` and `Stop` status handlers have no `timeout`; `PermissionRequest` keeps its 3600; the two waiters keep `asyncRewake` and their 86400.
+- **Does not assert:** that a real Claude Code accepts or honours the key; the hook's own bounds (`hooks/bound/*`).
+- **Platform coverage:** mac+linux.
+
+##### hooks/install/029 — A refresh adds the timeout to a status-only hook written without one, keeps a matching hand edit, and leaves a user's own handler in a shared rule untouched (issue #874).
+- **Layer:** as `hooks/install/028`.
+- **Agent:** none.
+- **Asserts:** an older deck-only `PreToolUse` rule with no `timeout` gains `"timeout": 10` and is reported installed; a second install with the value already there reports it skipped and leaves the settings equal; a different value (600) on the deck's own handler is set back to 10; in a rule that holds a user's handler (with its own `timeout` and `statusMessage`) and the deck's, the deck's handler gains `"timeout": 10`, the user's handler, the rule's `matcher` and the rule count are unchanged, and a second install changes nothing.
+- **Does not assert:** a real `~/.claude/settings.json` (the test works on an in-memory object); the other eight events (they share the one code path `hooks/install/028` pins).
+- **Platform coverage:** mac+linux.
+
 #### hooks/bound
 
 ##### hooks/bound/001 — A hook.log line holds the fixed keys in the fixed order, with `-` for a stage not reached and `slow=1` from 2 s (issue #874).

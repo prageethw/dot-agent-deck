@@ -811,13 +811,20 @@ fn hook_command(binary_path: &str) -> String {
 /// Build a rule object in the new hooks format:
 /// `{ "hooks": [{"type": "command", "command": "..."}] }`
 /// For Notification, adds a matcher for permission_prompt. With `waiter`, the
-/// native inbox waiter follows the status handler in the same rule.
+/// native inbox waiter follows the status handler in the same rule. The status
+/// handler of a status-only event carries the hook's `timeout`, never `async`
+/// (issue #874): Claude Code then ends a stuck hook after
+/// [`crate::hook::STATUS_HOOK_TIMEOUT_SECS`] instead of its 600 s default.
 fn make_rule(binary_path: &str, hook_type: &str, waiter: bool) -> Value {
     let command = hook_command(binary_path);
-    let mut handlers = vec![json!({
+    let mut status_handler = json!({
         "type": "command",
         "command": command
-    })];
+    });
+    if crate::hook::STATUS_ONLY_HOOK_EVENTS.contains(&hook_type) {
+        status_handler["timeout"] = json!(crate::hook::STATUS_HOOK_TIMEOUT_SECS);
+    }
+    let mut handlers = vec![status_handler];
     if waiter {
         handlers.push(waiter_handler(&waiter_command_for(&command)));
     }
@@ -1138,7 +1145,7 @@ fn install_impl_in(
         match crate::agent_hook_config::consolidate_deck_handlers_in_place(rules, &command, |cmd| {
             command_is_deck_install(cmd, binary_path)
         }) {
-            Some((rule_idx, _)) => {
+            Some((rule_idx, handler_idx)) => {
                 // A rule holding only the deck's commands — its status handler
                 // and, since PRD #1666, its waiter — is the deck's own: rewrite
                 // it whole so its `matcher` is the current one (the
@@ -1159,6 +1166,25 @@ fn install_impl_in(
                     && rules[rule_idx].get("command").is_none();
                 if deck_only {
                     rules[rule_idx] = expected;
+                } else if crate::hook::STATUS_ONLY_HOOK_EVENTS.contains(&hook_type) {
+                    // Issue #874: the consolidation above rewrote only the
+                    // command, so the deck's status handler in a rule the user
+                    // shares would never gain the `timeout`. Write the deck's
+                    // keys on that one handler, as the waiter does below, and
+                    // leave every other handler in the rule as it is.
+                    if let Some(handler) = rules[rule_idx]
+                        .get_mut("hooks")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|handlers| handlers.get_mut(handler_idx))
+                        .and_then(Value::as_object_mut)
+                        && let Value::Object(wanted) = expected["hooks"][0].clone()
+                    {
+                        for (key, value) in wanted {
+                            if key != "command" {
+                                handler.insert(key, value);
+                            }
+                        }
+                    }
                 }
             }
             None => {
@@ -2417,6 +2443,132 @@ mod tests {
             crate::hook::CLAUDE_HOLD_DEADLINE.as_secs() < PERMISSION_REQUEST_HOOK_TIMEOUT_SECS,
             "the held hook gives up before Claude Code cancels it"
         );
+    }
+
+    /// Scenario: A fresh install of the deck's Claude Code hooks writes the
+    /// nine status-only events with a 10-second `timeout` and no `async`, so a
+    /// stuck status hook is ended by Claude Code long before its 10-minute
+    /// default. The context and gated hooks keep what they had: no timeout on
+    /// the session, prompt and `Stop` status handlers, the long one on
+    /// `PermissionRequest`, and the waiters' own.
+    #[spec("hooks/install/028")]
+    #[test]
+    fn hooks_install_028_status_only_hooks_carry_a_ten_second_timeout() {
+        let gates = ClaudeHookGates {
+            stop_failure: true,
+            permission_request: true,
+            post_tool_use_failure: true,
+            async_rewake: true,
+        };
+        let binary = crate::test_paths::abs("/opt/deck/dot-agent-deck");
+        let mut settings = serde_json::json!({});
+        install_impl_gated(&mut settings, &binary, gates);
+        let first_handler = |hook_type: &str| -> Value {
+            let rules = settings["hooks"][hook_type]
+                .as_array()
+                .unwrap_or_else(|| panic!("{hook_type}: no rules"));
+            assert_eq!(rules.len(), 1, "{hook_type}: one deck rule");
+            rules[0]["hooks"][0].clone()
+        };
+
+        assert_eq!(crate::hook::STATUS_ONLY_HOOK_EVENTS.len(), 9);
+        for hook_type in crate::hook::STATUS_ONLY_HOOK_EVENTS {
+            let handler = first_handler(hook_type);
+            assert_eq!(
+                handler["timeout"],
+                crate::hook::STATUS_HOOK_TIMEOUT_SECS,
+                "{hook_type}"
+            );
+            assert_eq!(handler["timeout"], 10, "{hook_type}");
+            assert!(handler.get("async").is_none(), "{hook_type}: never async");
+            assert!(
+                handler["command"].as_str().is_some_and(command_is_ours),
+                "{hook_type}: the deck's own status handler"
+            );
+        }
+        for hook_type in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            let handler = first_handler(hook_type);
+            assert!(handler.get("timeout").is_none(), "{hook_type}");
+            assert!(handler.get("async").is_none(), "{hook_type}");
+        }
+        assert_eq!(
+            first_handler(PERMISSION_REQUEST_HOOK)["timeout"],
+            PERMISSION_REQUEST_HOOK_TIMEOUT_SECS
+        );
+        for hook_type in WAITER_HOOK_TYPES {
+            let waiter = &settings["hooks"][*hook_type][0]["hooks"][1];
+            assert_eq!(waiter["timeout"], WAITER_TIMEOUT_SECS, "{hook_type}");
+            assert_eq!(waiter["asyncRewake"], true, "{hook_type}");
+        }
+    }
+
+    /// Scenario: A deck that starts over an older install refreshes the
+    /// status-only hook it wrote without a timeout, so it gains the 10-second
+    /// one; a rule that already carries it is left alone and the file is not
+    /// rewritten, and a different value on the deck's own handler is set back
+    /// to 10. When the deck's handler shares a rule with a handler of the
+    /// user's, the deck's handler gains the `timeout` and the user's handler
+    /// keeps every byte.
+    #[spec("hooks/install/029")]
+    #[test]
+    fn hooks_install_029_a_refresh_adds_the_timeout_and_keeps_a_matching_hand_edit() {
+        let gates = ClaudeHookGates {
+            stop_failure: true,
+            permission_request: true,
+            post_tool_use_failure: true,
+            async_rewake: true,
+        };
+        let binary = crate::test_paths::abs("/opt/deck/dot-agent-deck");
+        let status = hook_command(&binary);
+
+        // (a) An older deck-only rule with no timeout gains it.
+        let mut settings = serde_json::json!({"hooks": {
+            "PreToolUse": [{"hooks": [{"type": "command", "command": status.clone()}]}]
+        }});
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(outcome.installed.contains(&"PreToolUse"));
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            10
+        );
+
+        // (b) A rule already carrying the same value is skipped and the file
+        // is the same; a different value on the deck's own handler becomes 10.
+        let before = settings.clone();
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(outcome.skipped.contains(&"PreToolUse"));
+        assert!(!outcome.installed.contains(&"PreToolUse"));
+        assert_eq!(settings, before);
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = serde_json::json!(600);
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(outcome.installed.contains(&"PreToolUse"));
+        assert_eq!(settings, before);
+
+        // (c) A rule the user shares: only the deck's handler gains the key.
+        let user_handler = serde_json::json!({
+            "type": "command",
+            "command": "logger tool",
+            "timeout": 99,
+            "statusMessage": "logging"
+        });
+        let mut settings = serde_json::json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [
+                user_handler.clone(),
+                {"type": "command", "command": status.clone()}
+            ]}]
+        }});
+        let outcome = install_impl_gated(&mut settings, &binary, gates);
+        assert!(outcome.installed.contains(&"PreToolUse"));
+        let rules = settings["hooks"]["PreToolUse"].as_array().expect("rules");
+        assert_eq!(rules.len(), 1, "the deck did not add a rule");
+        assert_eq!(rules[0]["matcher"], "Bash");
+        assert_eq!(rules[0]["hooks"][0], user_handler, "the user's handler");
+        assert_eq!(rules[0]["hooks"][1]["command"], status);
+        assert_eq!(rules[0]["hooks"][1]["timeout"], 10);
+        assert_eq!(rules[0]["hooks"].as_array().expect("handlers").len(), 2);
+        let again = settings.clone();
+        install_impl_gated(&mut settings, &binary, gates);
+        assert_eq!(settings, again, "a second install changes nothing");
     }
 
     /// PRD #1666 part 2 (wire audit W06): `hooks install` from another build
