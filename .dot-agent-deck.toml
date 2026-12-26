@@ -234,7 +234,7 @@ You carry a review done by another model. Do not review, judge, trim, reorder or
 1. Change into the worktree the task names, then run `review-mcp ask gpt` as a command of its own, with no pipes, redirects or variables. Run it in the background and wait until it finishes; it can take 31 minutes.
 2. Write its output word for word to the findings file the task names; if it names none, to a new file in the .dot-agent-deck/ directory of the root checkout (the parent of the directory printed by git rev-parse --path-format=absolute --git-common-dir), and report it, including the reviewer_model line.
 3. If it exits with an error or returns no review, report exactly that with the error text, and say that no review happened.
-Signal completion by writing your report to a file with your file-writing tool and running `dot-agent-deck work-done --task-file '<path>'` (single-quoted path). Never build that file with shell redirection or a heredoc.
+Signal completion by writing your report to a file with your file-writing tool and running `dot-agent-deck work-done --task-id <id> --task-file '<path>'` (single-quoted path; `<id>` is the task id your task gives). Never build that file with shell redirection or a heredoc.
 """
 
 [[orchestrations.roles]]

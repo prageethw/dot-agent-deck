@@ -73,7 +73,7 @@ Run that **once** — it is a read-only daemon round-trip and its answer describ
 
 ## Which orchestration — `mixed` by default, and the provider is a SESSION property
 
-Since issue #705 this repo defines **three** orchestrations rather than one: `mixed`, `anthropic` and `GPT`. They run the identical six roles with the identical prompts; only which agent each role launches differs.
+Since issue #705 this repo defines **three** orchestrations rather than one: `mixed`, `anthropic` and `GPT`. They run the identical seven roles with the identical prompts; only which agent each role launches differs.
 
 **Keep shape and provider separate — they are different kinds of decision:**
 

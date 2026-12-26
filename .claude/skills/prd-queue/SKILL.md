@@ -291,7 +291,7 @@ Show what was excluded and why. In-flight exclusions especially: that is where t
 Otherwise **ask how many to dispatch, recommending 1–2.** That is deliberately lower than `/issue-queue`'s 2–3, for two reasons that compound:
 
 - **A PRD unit is the whole lifecycle, not one fix.** It runs to 100% completion, opens a PR, and waits for CI and the automated reviewers to settle — typically more than once. Since issue #502 the e2e tier is CI's job rather than each unit's (CLAUDE.md rule 5), which takes the single most expensive local gate out of every unit, but a PRD unit still builds its own multi-GB `target/`, runs the full clippy and fast tiers repeatedly whenever its change has Rust in it (`cargo xtask affected-checks` selects them), and waits on review rounds.
-- **A team unit is six agents, not one.** This repo's `dot-agent-deck` orchestration defines six roles (orchestrator, coder, reviewer, auditor, tester, release), so two team-shaped PRDs is twelve concurrent agents over two multi-GB `target/` trees. CLAUDE.md rule 14 records how that pressure surfaces — a misleading `linking with 'cc' failed`, or a `SIGKILL` on `rustc` — and an agent hitting either will blame its PRD rather than the batch size.
+- **A team unit is seven agents, not one.** This repo's `dot-agent-deck` orchestration defines seven roles (orchestrator, coder, reviewer, reviewer-gpt, auditor, tester, release), so two team-shaped PRDs is twelve concurrent agents over two multi-GB `target/` trees. CLAUDE.md rule 14 records how that pressure surfaces — a misleading `linking with 'cc' failed`, or a `SIGKILL` on `rustc` — and an agent hitting either will blame its PRD rather than the batch size.
 
 Ask **which** PRDs too, unless the runner already named them. Relative priority among PRDs is theirs to judge and is not legible from the queue.
 
@@ -345,7 +345,7 @@ Show the runner the output and ask, **for each PRD separately**, which shape it 
 
 ### Provider — which orchestration — asked **once per session**
 
-Since issue #705 this repo defines **three** orchestrations rather than one: `mixed`, `anthropic` and `GPT`. They run the identical six roles with the identical prompts, workflow and delegation contract; only which agent each role launches differs. So the listing now offers three, and the old single question — "one agent or a team?" — has quietly become a four-way one.
+Since issue #705 this repo defines **three** orchestrations rather than one: `mixed`, `anthropic` and `GPT`. They run the identical seven roles with the identical prompts, workflow and delegation contract; only which agent each role launches differs. So the listing now offers three, and the old single question — "one agent or a team?" — has quietly become a four-way one.
 
 **Do not ask it that way.** Fold the provider into the per-PRD shape question and the runner re-answers a settled decision on every PRD in the batch:
 
