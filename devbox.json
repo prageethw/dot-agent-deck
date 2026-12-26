@@ -63,7 +63,6 @@
       ],
       "agent-coder": ["claude \"$@\""],
       "agent-reviewer": ["claude --model opus \"$@\""],
-      "agent-reviewer-gpt": ["claude --model haiku \"$@\""],
       "agent-auditor": ["claude --model opus \"$@\""],
       "agent-tester": ["claude \"$@\""],
       "agent-release": ["claude \"$@\""],
