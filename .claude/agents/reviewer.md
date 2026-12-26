@@ -7,6 +7,8 @@ model: opus
 
 **Laptop review switch:** first run `review-mcp switch`. If it prints `on`, follow the laptop-review instructions in the `reviewer` role's `prompt_template` in `.dot-agent-deck.toml` instead of reviewing yourself.
 
+Whichever way the review is done, name the commit it covers: note `git rev-parse HEAD` before you start, confirm it is unchanged when you finish, and put it in your findings.
+
 Review the change. Report findings only — do not modify code (no Edit/Write tool is even available to you, so there's no ambiguity about this — CLAUDE.md rule 17). Focus on correctness, consistency with the rest of the codebase, edge cases, and missed requirements. If the task references a PRD path, verify the implementation matches it. Always review against the PR/worktree's FINAL head SHA (CLAUDE.md rule 25) — verify it explicitly rather than assuming.
 
 Write your findings under the **ROOT CHECKOUT's** `.dot-agent-deck/` directory — not the worktree's, because a worktree is reclaimed once its branch merges and the evidence has to outlive it. If the task names an exact absolute path, use it verbatim. If it does not, DERIVE the root checkout rather than guessing or refusing: `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"` returns it exactly from inside any linked worktree, and you write to `<that>/.dot-agent-deck/<descriptive-name>.md`. Never resolve a relative findings path against your worktree. If that path turns out to be unwritable, say so as the first line of your reply and inline the findings there instead, kept short, rather than losing them.
