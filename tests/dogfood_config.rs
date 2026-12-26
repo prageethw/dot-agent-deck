@@ -167,7 +167,11 @@ fn launched_program(
     scripts: &serde_json::Map<String, serde_json::Value>,
     command: &str,
 ) -> Option<String> {
-    let script = command.strip_prefix("devbox run ")?.trim();
+    // The first word names the script; what follows is passed on to it.
+    let script = command
+        .strip_prefix("devbox run ")?
+        .split_whitespace()
+        .next()?;
     let body = scripts.get(script).unwrap_or_else(|| {
         panic!("a role runs `{command}`, but devbox.json defines no script named `{script}`")
     });

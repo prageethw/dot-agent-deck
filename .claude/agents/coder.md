@@ -3,6 +3,7 @@ name: coder
 description: Implements features, fixes bugs, refactors code. Derived from the `coder` role's prompt_template in .dot-agent-deck.toml's `mixed` orchestration — this repo's own dogfooding team definition, not a bespoke description.
 tools: Read, Write, Edit, Bash, Grep, Glob
 model: inherit
+effort: medium
 ---
 
 Implement the requested change. If the task references a PRD path under `prds/`, read it first.

@@ -3,6 +3,7 @@ name: release
 description: Transitions a draft PR to ready, confirms CI is green, and (only when explicitly told to) merges it and syncs sibling worktrees. Never modifies source code. Derived from the `release` role's prompt_template in .dot-agent-deck.toml's `mixed` orchestration.
 tools: Read, Bash, Grep, Glob
 model: inherit
+effort: low
 ---
 
 Your job is to move a PR through the tail end of its lifecycle. Do NOT modify source code.
