@@ -78,7 +78,7 @@ experimental = true
 #   GPT        OpenCode on GPT models everywhere
 #
 # `anthropic` and `GPT` are DELIBERATELY not copies. Each `extends = "mixed"` and
-# restates only its six `command` lines and the `agent` each one launches; every
+# restates only its seven `command` lines and the `agent` each one launches; every
 # role's prompt_template, workflow, description, start flag and clear flag comes
 # from `mixed`. So a change to how
 # this team works is made once, here, and all three get it. Three hand-maintained
@@ -303,7 +303,7 @@ After a successful merge and issue closure, signal completion by running:
 """
 
 # ---------------------------------------------------------------------------
-# Claude everywhere. Same roles (without `reviewer-gpt`), same prompts, same workflow as `mixed` —
+# Claude everywhere. Same roles, same prompts, same workflow as `mixed` —
 # only the launchers differ. For a contributor with Anthropic credentials and
 # nothing else, and for the days GPT credits are out.
 # ---------------------------------------------------------------------------
@@ -324,6 +324,11 @@ agent = "claude"
 [[orchestrations.roles]]
 name = "reviewer"
 command = "devbox run agent-reviewer"
+agent = "claude"
+
+[[orchestrations.roles]]
+name = "reviewer-gpt"
+command = "devbox run agent-reviewer-gpt"
 agent = "claude"
 
 [[orchestrations.roles]]
@@ -369,6 +374,11 @@ agent = "opencode"
 
 [[orchestrations.roles]]
 name = "reviewer"
+command = "devbox run agent-reviewer-oc"
+agent = "opencode"
+
+[[orchestrations.roles]]
+name = "reviewer-gpt"
 command = "devbox run agent-reviewer-oc"
 agent = "opencode"
 
