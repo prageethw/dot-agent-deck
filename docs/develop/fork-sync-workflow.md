@@ -10,7 +10,7 @@ Before delegating any work from a checkout (root checkout, worktree, or PR revie
 
 ```bash
 grep -A1 'name = "coder"' .dot-agent-deck.toml
-# expect: command = "devbox run claude-sonnet-devbox"
+# expect: command = "devbox run claude-sonnet-devbox --effort medium"
 ```
 
 If that command instead reads `devbox run agent-coder`, `devbox run pi-sol`, `devbox run oc-big`, `devbox run codex-big`, or similar upstream-style names, the checkout predates the fork's devbox-wrapper customisation (PR #7) and delegated workers will silently launch with the wrong model/tool — no error, just wrong behaviour observable only by noticing the wrong model running.
