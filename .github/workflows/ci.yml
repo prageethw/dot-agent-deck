@@ -1765,10 +1765,8 @@ jobs:
   # nothing in CI ran the script — `build-windows` compiles natively and never
   # invokes it.
   #
-  # This is NOT a substitute for the native Windows gate. `build-windows` below
-  # (real build + clippy + tests on a real Windows runner) is switched off until
-  # Windows ships (see its comment block), so this is the only Windows job that
-  # runs, and it is a type-check only.
+  # This is NOT a substitute for the native Windows gate, and on this fork
+  # neither job runs: this one and `build-windows` below are both `if: false`.
   # This job answers a different question: *does the script itself still work?*
   # A dependency bump can pull in another native library and break it without
   # breaking anything else, and the breakage is then seen only by whoever next
@@ -1852,10 +1850,8 @@ jobs:
   # broken by a skipped job: the aggregate `build` gate does not list it, and
   # `notify-main-red` only reacts to a `failure` result.
   #
-  # What remains for Windows is `windows-cross-check` above, a type-check of the
-  # workspace, tests included, for the Windows target. It does not lint with
-  # `-D warnings`, so while this job is off a Windows-only lint or test break can
-  # merge with every check green.
+  # `windows-cross-check` above is off too on this fork, so a Windows break of
+  # any kind can merge with every check green.
   #
   # `scripts/check-symlinks.sh` and its `--self-test` ran only inside this job
   # (the "Tracked symlinks materialised as links" step below), so while it is off
