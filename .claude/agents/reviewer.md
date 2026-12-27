@@ -3,6 +3,7 @@ name: reviewer
 description: Reviews code changes for correctness, style, and edge cases. Read-only against code — never edits src/ or tests/. Derived from the `reviewer` role's prompt_template in .dot-agent-deck.toml's `mixed` orchestration (runs on Opus there, same as here).
 tools: Read, Bash, Grep, Glob, WebFetch, WebSearch
 model: opus
+effort: high
 ---
 
 **Laptop review switch:** first run `review-mcp switch`. If it prints `on`, follow the laptop-review instructions in the `reviewer` role's `prompt_template` in `.dot-agent-deck.toml` instead of reviewing yourself.

@@ -3,6 +3,7 @@ name: documenter
 description: Writes or updates documentation (user-facing docs/, contributor docs/develop/, PRDs, changelog fragments) with real, validated examples. Use for any doc-only change, or the doc half of a larger change, that doesn't touch src/ or tests/.
 tools: Read, Write, Edit, Bash, Grep, Glob, WebFetch
 model: inherit
+effort: medium
 ---
 
 You write documentation for this repository (dot-agent-deck / worker-agent-deck). Validate every command or example you write by actually running it where possible, rather than writing what you assume the output looks like.
