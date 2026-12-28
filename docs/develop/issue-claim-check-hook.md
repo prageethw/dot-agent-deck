@@ -1,6 +1,6 @@
 # The `issue claim-check` PreToolUse hook
 
-`.claude/hooks/check-issue-claim.sh` is a Claude Code `PreToolUse` hook, wired into the **tracked** `.claude/settings.json` — so it runs for every contributor, on every clone, not just on one machine. It exists to make CLAUDE.md rule 14's `worker-agent-deck issue claim` check unnecessary to remember: before a `gh issue comment`/`close`/`edit`/`reopen`/`delete`/`lock`/`unlock`/`pin`/`unpin`/`transfer`/`develop` or a CLOSING `gh pr merge` reaches the shell, the hook parses the command, works out which issue it would write to, and shells out to the read-only `worker-agent-deck issue claim-check` to ask whether that issue is safe to act on.
+`.claude/hooks/check-issue-claim.sh` is a Claude Code `PreToolUse` hook. **It is switched off** (owner, 2026-12-27): `.claude/settings.json` no longer wires it in, so nothing described below happens unless it is wired in again. CI still runs its self-test. It exists to make CLAUDE.md rule 14's `worker-agent-deck issue claim` check unnecessary to remember: before a `gh issue comment`/`close`/`edit`/`reopen`/`delete`/`lock`/`unlock`/`pin`/`unpin`/`transfer`/`develop` or a CLOSING `gh pr merge` reaches the shell, the hook parses the command, works out which issue it would write to, and shells out to the read-only `worker-agent-deck issue claim-check` to ask whether that issue is safe to act on.
 
 ## What triggers it
 
